@@ -1,0 +1,341 @@
+{
+	bounce_fees: { base: 12000 },
+	init: `{
+		$OPERATING_FEE_BYTES = 12000;
+		$MIN_STAKE_BYTES = 10000;
+		$MAX_CHAIN_ID = 999999999999999;
+		$MAX_ACTIVE_VOTES_PER_WALLET = 16;
+		$MAX_COSIGNERS = 10;
+		$MAX_PROTOCOL_VERSION_LENGTH = 32;
+		$MAX_ACTIVATION_DELAY_SECONDS = 2592000;
+		$PROPOSAL_ACTIVATION_WINDOW_SECONDS = 604800;
+
+		$received_bytes = trigger.output[[asset=base]];
+		$d = trigger.data;
+		$action = $d.action otherwise '';
+
+		require(trigger.address == trigger.initial_address, 'direct wallet calls only');
+		require(trigger.output[[asset!=base]].asset == 'none', 'only GBYTE payments are accepted');
+		require(typeof($action) == 'string', 'action must be a string');
+		require($action == 'deposit_stake' OR $received_bytes == $OPERATING_FEE_BYTES, 'send exact 12000 bytes operating fee');
+
+		$caller = trigger.address;
+		$caller_stake = var['stake_' || $caller] otherwise 0;
+		$caller_votes = var['votes_' || $caller] otherwise {};
+		$is_withdraw = $action == 'withdraw_stake';
+
+		if ($is_withdraw) {
+			$withdraw_bytes = $d.amount otherwise 0;
+			$rem = $caller_stake - $withdraw_bytes;
+			require(
+				is_integer($withdraw_bytes) AND $withdraw_bytes > 0 AND $withdraw_bytes <= $caller_stake
+				AND ($rem == 0 OR ($withdraw_bytes >= $MIN_STAKE_BYTES AND $rem >= $MIN_STAKE_BYTES)),
+				'invalid withdraw amount'
+			);
+		}
+	}`,
+	messages: [
+		{
+			if: `{ $is_withdraw }`,
+			app: 'payment',
+			payload: {
+				asset: 'base',
+				outputs: [
+					{ address: "{ $caller }", amount: "{ $withdraw_bytes }" }
+				]
+			}
+		},
+		{
+			app: 'state',
+			state: `{
+				$out = {};
+				response['ochain_gov'] = 'v1';
+				response['event'] = $action;
+
+				if ($action == 'deposit_stake' OR $is_withdraw) {
+					$stake_change = $is_withdraw ? -$withdraw_bytes : $received_bytes - $OPERATING_FEE_BYTES;
+					$new_stake = $caller_stake + $stake_change;
+					if (!$is_withdraw)
+						require($stake_change > 0 AND $new_stake >= $MIN_STAKE_BYTES AND $new_stake <= $MAX_CHAIN_ID, 'total stake must be between 10000 and 999999999999999 bytes');
+					else if ($new_stake == 0)
+						$out.votes = 0;
+
+					var['stake_' || $caller] = $new_stake;
+
+					foreach($caller_votes, $MAX_ACTIVE_VOTES_PER_WALLET, ($k, $v) => {
+						var['vote_weight_' || $k || '_' || $v] += $stake_change;
+						$p = var['pending_proposal_' || $k];
+						$s = $p.signs[$v];
+						if ($s) {
+							$p.lead = $p.lead + $s * $stake_change;
+							$clr = timestamp > $p.expires_at OR $p.lead <= 0;
+							var['pending_proposal_' || $k] = $clr ? false : $p;
+							if ($clr)
+								var['frozen_proposal_profile_' || $k] = false;
+						}
+					});
+
+					response['staker'] = $caller;
+					response['stake'] = $new_stake;
+					response['updated_votes'] = length($caller_votes);
+
+				} else if ($action == 'register_block_producer') {
+					$out.validate_base = {
+						evm_fee_recipient: '',
+						bft_quorum_threshold: 1,
+						bft_cosigner_pubkeys: '',
+						min_gas_fee_policy: 'min_gwei=1'
+					};
+					response['block_producer'] = $caller;
+
+				} else {
+					require(
+						$action == 'update_active_producer_profile'
+						OR $action == 'create_chain'
+						OR $action == 'vote'
+						OR $action == 'remove_vote'
+						OR $action == 'cancel_proposal'
+						OR $action == 'activate_proposal',
+						'unknown action'
+					);
+					$chain_id = $d.chain_id otherwise 0;
+					require(is_integer($chain_id) AND $chain_id >= 1 AND $chain_id <= $MAX_CHAIN_ID, 'chain_id must be an integer between 1 and 999999999999999');
+					$chain = var['chain_' || $chain_id];
+					response['chain_id'] = $chain_id;
+
+					if ($action == 'update_active_producer_profile') {
+						require($chain AND $caller == $chain.active_block_producer, 'only the active block producer can update its profile');
+						$has_fields = exists($d.evm_fee_recipient)
+							OR exists($d.bft_quorum_threshold)
+							OR exists($d.bft_cosigner_pubkeys)
+							OR exists($d.min_gas_fee_policy);
+						$reg_p = var['block_producer_profile_' || $caller];
+						if ($has_fields)
+							$out.validate_base = var['active_producer_profile_' || $chain_id] otherwise $reg_p;
+						else {
+							require($reg_p, 'registered block producer profile not found');
+							$reg_p.updated_at = timestamp;
+							$out.p = $reg_p;
+						}
+						$out.chain = $chain;
+
+					} else if ($action == 'create_chain') {
+						require(!$chain, 'chain already exists');
+						$reg_p = var['block_producer_profile_' || $caller];
+						require($reg_p, 'caller must register_block_producer first');
+
+						$out.ver = exists($d.protocol_version) ? $d.protocol_version : 'v1.0.0';
+						$delay = exists($d.activation_delay_seconds) ? $d.activation_delay_seconds : 60;
+						$gh = typeof($d.genesis_hash) == 'string' ? to_lower(starts_with($d.genesis_hash, '0x') ? substring($d.genesis_hash, 2) : $d.genesis_hash) : '';
+						require(is_integer($delay) AND $delay >= 1 AND $delay <= $MAX_ACTIVATION_DELAY_SECONDS, 'invalid activation_delay_seconds');
+						require(length($gh) == 64 AND has_only($gh, '0-9a-f') AND $gh != '0000000000000000000000000000000000000000000000000000000000000000', 'invalid genesis_hash');
+
+						$out.chain = {
+							active_block_producer: $caller,
+							active_protocol_version: $out.ver,
+							activation_delay_seconds: $delay,
+							epoch: 0,
+							genesis_hash: '0x' || $gh
+						};
+						$out.p = $reg_p;
+						response['activation_delay_seconds'] = $delay;
+
+					} else {
+						require($chain, 'unknown chain_id');
+						$subject = $d.subject otherwise '';
+						require($subject == 'block_producer' OR $subject == 'protocol_version', 'invalid subject');
+
+						$is_bp = $subject == 'block_producer';
+						$bk = $chain_id || '_' || ($is_bp ? 'producer' : 'version');
+						$wp = 'vote_weight_' || $bk || '_';
+						$pk = 'pending_proposal_' || $bk;
+						$fk = 'frozen_proposal_profile_' || $bk;
+						$av = $is_bp ? $chain.active_block_producer : $chain.active_protocol_version;
+
+						$pp = var[$pk];
+						$aw = var[$wp || $av] otherwise 0;
+						$pw = $pp ? (var[$wp || $pp.proposed_value] otherwise 0) : 0;
+						response['subject'] = $subject;
+
+						if ($action == 'vote') {
+							require($caller_stake >= $MIN_STAKE_BYTES, 'must hold at least 10000 bytes of stake');
+							$tv = $d.value otherwise '';
+							if ($is_bp) {
+								$tp = is_valid_address($tv) ? var['block_producer_profile_' || $tv] : false;
+								require($tp, 'block producer must be a valid registered Obyte address');
+							} else
+								$out.ver = $tv;
+
+							$prev = $caller_votes[$bk] otherwise '';
+							$tw_base = var[$wp || $tv] otherwise 0;
+
+							if ($prev != $tv) {
+								if (!$prev)
+									require(length($caller_votes) < $MAX_ACTIVE_VOTES_PER_WALLET, 'cannot vote in more than 16 active ballots per wallet');
+								else
+									$out.dec_key = $wp || $prev;
+								var[$wp || $tv] += $caller_stake;
+								$caller_votes[$bk] = $tv;
+								$out.votes = $caller_votes;
+
+								$tw = $tw_base + $caller_stake;
+								$aw_new = $tv == $av ? $aw + $caller_stake : ($prev == $av ? $aw - $caller_stake : $aw);
+								$pw_new = $pp ? ($tv == $pp.proposed_value ? $pw + $caller_stake : ($prev == $pp.proposed_value ? $pw - $caller_stake : $pw)) : 0;
+							} else {
+								$tw = $tw_base;
+								$aw_new = $aw;
+								$pw_new = $pw;
+							}
+
+							$pp_alive = $pp AND timestamp <= $pp.expires_at AND $pw_new > $aw_new;
+							if ($tv != $av AND $tw > $aw_new AND (!$pp_alive OR ($pp.proposed_value != $tv AND $tw > $pw_new))) {
+								$allow = timestamp + $chain.activation_delay_seconds;
+								$exp = $allow + $PROPOSAL_ACTIVATION_WINDOW_SECONDS;
+								$signs = {};
+								$signs[$tv] = 1;
+								$signs[$av] = -1;
+								$out.pending = {
+									proposed_value: $tv,
+									proposed_at: timestamp,
+									expires_at: $exp,
+									lead: $tw - $aw_new,
+									signs: $signs
+								};
+								$out.frozen = $is_bp ? $tp : 0;
+								response['proposed_value'] = $tv;
+								response['activation_allowed_at'] = $allow;
+								response['activation_expires_at'] = $exp;
+							} else if ($pp) {
+								if (!$pp_alive) {
+									$out.pending = 0;
+									$out.frozen = 0;
+								} else if ($prev != $tv AND ($tv == $pp.proposed_value OR $prev == $pp.proposed_value OR $tv == $av OR $prev == $av)) {
+									$pp.lead = $pw_new - $aw_new;
+									$out.pending = $pp;
+								}
+							}
+
+							response['value'] = $tv;
+							response['stake'] = $caller_stake;
+
+						} else if ($action == 'remove_vote') {
+							$prev = $caller_votes[$bk] otherwise '';
+							require($prev, 'you have no active vote on this ballot');
+							delete($caller_votes, $bk);
+							$out.dec_key = $wp || $prev;
+							$out.votes = length($caller_votes) ? $caller_votes : 0;
+
+							if ($pp) {
+								$pw_new = $prev == $pp.proposed_value ? $pw - $caller_stake : $pw;
+								$aw_new = $prev == $av ? $aw - $caller_stake : $aw;
+								if (timestamp > $pp.expires_at OR $pw_new <= $aw_new) {
+									$out.pending = 0;
+									$out.frozen = 0;
+								} else if ($prev == $pp.proposed_value OR $prev == $av) {
+									$pp.lead = $pw_new - $aw_new;
+									$out.pending = $pp;
+								}
+							}
+							response['removed_value'] = $prev;
+
+						} else if ($action == 'cancel_proposal') {
+							require($pp, 'there is no pending proposal');
+							require(timestamp > $pp.expires_at OR $pw <= $aw, 'cannot cancel active winning proposal');
+							$out.pending = 0;
+							$out.frozen = 0;
+							response['cancelled_value'] = $pp.proposed_value;
+
+						} else {
+							require($pp, 'there is no pending proposal');
+							require(timestamp >= $pp.proposed_at + $chain.activation_delay_seconds, 'activation delay has not passed yet');
+							require(timestamp <= $pp.expires_at, 'proposal activation window expired');
+							require($pw > $aw, 'proposed value no longer has winning votes');
+
+							if ($is_bp)
+								$chain.active_block_producer = $pp.proposed_value;
+							else
+								$chain.active_protocol_version = $pp.proposed_value;
+							$out.chain = $chain;
+							$out.p = var[$is_bp ? $fk : 'active_producer_profile_' || $chain_id] otherwise var['block_producer_profile_' || $chain.active_block_producer];
+							$out.pending = 0;
+							$out.frozen = 0;
+						}
+					}
+				}
+
+				if ($out.validate_base) {
+					$bp = $out.validate_base;
+					$in_fee = exists($d.evm_fee_recipient) ? $d.evm_fee_recipient : $bp.evm_fee_recipient;
+					$thr = exists($d.bft_quorum_threshold) ? $d.bft_quorum_threshold : $bp.bft_quorum_threshold;
+					$in_keys = exists($d.bft_cosigner_pubkeys) ? $d.bft_cosigner_pubkeys : $bp.bft_cosigner_pubkeys;
+					$pol = exists($d.min_gas_fee_policy) ? $d.min_gas_fee_policy : $bp.min_gas_fee_policy;
+
+					require(
+						typeof($in_fee) == 'string' AND length($in_fee) == 42 AND starts_with($in_fee, '0x') AND has_only(substring($in_fee, 2), '0-9a-fA-F'),
+						'invalid evm_fee_recipient'
+					);
+					require(is_integer($thr) AND $thr >= 1 AND $thr <= $MAX_COSIGNERS, 'invalid bft_quorum_threshold');
+					require(typeof($in_keys) == 'string', 'invalid bft_cosigner_pubkeys');
+
+					$keys = to_lower($in_keys);
+					$key_list = split($keys, ',', 11);
+					$kcnt = length($key_list);
+					require(
+						has_only($keys, '0-9a-f,') AND $kcnt >= $thr AND $kcnt <= $MAX_COSIGNERS
+						AND (exists($d.bft_quorum_threshold) OR $kcnt == 1 OR !exists($d.bft_cosigner_pubkeys) OR ($thr > 1 AND length($keys) == length($bp.bft_cosigner_pubkeys))),
+						'invalid bft_cosigner_pubkeys or bft_quorum_threshold'
+					);
+
+					$seen = {};
+					foreach($key_list, 10, $cosigner_pk => {
+						if (length($cosigner_pk) == 64)
+							$seen[$cosigner_pk] = 1;
+					});
+					require(length($seen) == $kcnt, 'every entry in bft_cosigner_pubkeys must be a unique 64-character hex Ed25519 public key');
+
+					$gw = typeof($pol) == 'string' AND starts_with($pol, 'min_gwei=') ? substring($pol, 9) : '';
+					require($gw != '' AND length($gw) <= 6 AND has_only($gw, '0-9'), 'invalid min_gas_fee_policy');
+
+					$out.p = {
+						evm_fee_recipient: to_lower($in_fee),
+						bft_quorum_threshold: $thr,
+						bft_cosigner_pubkeys: $keys,
+						min_gas_fee_policy: $pol,
+						updated_at: timestamp
+					};
+					if ($action == 'register_block_producer')
+						var['block_producer_profile_' || $caller] = $out.p;
+				}
+
+				if (exists($out.ver))
+					require(
+						typeof($out.ver) == 'string' AND $out.ver != '' AND length($out.ver) <= $MAX_PROTOCOL_VERSION_LENGTH AND has_only($out.ver, '0-9a-zA-Z._+-'),
+						'protocol_version must be 1 to 32 characters (letters, digits, . _ + -)'
+					);
+				if ($out.dec_key)
+					var[$out.dec_key] -= $caller_stake;
+				if (exists($out.votes))
+					var['votes_' || $caller] = $out.votes otherwise false;
+				if (exists($out.pending))
+					var[$pk] = $out.pending otherwise false;
+				if (exists($out.frozen))
+					var[$fk] = $out.frozen otherwise false;
+				if ($out.chain) {
+					$out.chain.epoch = $out.chain.epoch + 1;
+					var['chain_' || $chain_id] = $out.chain;
+					var['active_producer_profile_' || $chain_id] = $out.p;
+					response['epoch'] = $out.chain.epoch;
+					response['genesis_hash'] = $out.chain.genesis_hash;
+					response['active_block_producer'] = $out.chain.active_block_producer;
+					response['active_protocol_version'] = $out.chain.active_protocol_version;
+				}
+				if ($out.p) {
+					response['evm_fee_recipient'] = $out.p.evm_fee_recipient;
+					response['bft_quorum_threshold'] = $out.p.bft_quorum_threshold;
+					response['bft_cosigner_pubkeys'] = $out.p.bft_cosigner_pubkeys;
+					response['min_gas_fee_policy'] = $out.p.min_gas_fee_policy;
+				}
+			}`
+		}
+	]
+}

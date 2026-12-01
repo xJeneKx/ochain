@@ -1,0 +1,55 @@
+# Supply-chain note: images use pinned minor tags for local reproducibility;
+# pin immutable @sha256:... image digests for production deployments.
+services:
+  postgres:
+    image: postgres:16.8-alpine3.21
+    restart: unless-stopped
+    networks:
+      - blockscout_db
+    environment:
+      POSTGRES_DB: blockscout
+      POSTGRES_USER: blockscout
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    volumes:
+      - blockscout_pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U blockscout -d blockscout"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  blockscout:
+    image: blockscout/blockscout:6.10.1
+    init: true
+    restart: unless-stopped
+    networks:
+      - default
+      - blockscout_db
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql://blockscout:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/blockscout
+      SECRET_KEY_BASE: ${SECRET_KEY_BASE:?set SECRET_KEY_BASE in .env (openssl rand -hex 32)}
+      ECTO_USE_SSL: "${ECTO_USE_SSL:-false}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:4000:4000"
+    command: >
+      sh -c "bin/blockscout eval 'Elixir.Explorer.ReleaseTasks.create_and_migrate()' && exec bin/blockscout start"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:4000/api/v2/config/backend-version >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+networks:
+  blockscout_db:
+    internal: true
+
+volumes:
+  blockscout_pg:

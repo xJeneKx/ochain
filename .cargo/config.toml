@@ -1,0 +1,10 @@
+[build]
+jobs = 2
+
+[resolver]
+incompatible-rust-versions = "fallback"
+
+[env]
+VERGEN_GIT_SHA = "b9abbcc1b982755baa9021e6874e2e58936ca65f"
+VERGEN_GIT_DESCRIBE = "v2.11.0"
+VERGEN_GIT_DIRTY = "false"

@@ -1,0 +1,26 @@
+[package]
+name = "ochain-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+bincode.workspace = true
+zstd.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+alloy-primitives.workspace = true
+alloy-consensus.workspace = true
+alloy-eips.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+alloy-signer.workspace = true
+alloy-signer-local.workspace = true

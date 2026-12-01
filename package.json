@@ -1,0 +1,27 @@
+{
+  "name": "ochain",
+  "version": "2.0.0",
+  "private": true,
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "node": "^22.18.0 || >=24.0.0"
+  },
+  "scripts": {
+    "compile:stepper": "node scripts/compile-stepper.cjs",
+    "test:browser": "node --test obyte-bridge/test/game.browser.test.cjs",
+    "test:unit": "node --test obyte-bridge/test/*.unit.test.cjs",
+    "test:aa": "node --test obyte-bridge/test/*live*.test.cjs",
+    "test:e2e": "node --test obyte-bridge/test/*e2e*.test.cjs",
+    "test": "npm run test:unit && npm run test:aa && npm run test:e2e",
+    "bridge": "node obyte-bridge/bin/obyte-bridge.cjs"
+  },
+  "dependencies": {
+    "headless-obyte": "git+https://github.com/byteball/headless-obyte.git#bdd6664cca9d0ac7476d57c829b4a3aaae0160d8",
+    "ocore": "git+https://github.com/byteball/ocore.git#18c6565be19eae3a251980c30f4ecee85893fb7f",
+    "sqlite3": "5.1.7"
+  },
+  "devDependencies": {
+    "playwright-core": "1.56.1",
+    "aa-testkit": "git+https://github.com/valyakin/aa-testkit.git#fb8ed3fafe601de68d4010897818cfb5cd3254ed"
+  }
+}

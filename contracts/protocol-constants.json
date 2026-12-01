@@ -1,0 +1,22 @@
+{
+  "batch_app_tag": "ochain.batch.v1",
+  "force_app_tag": "ochain.force.v1",
+  "max_chain_id": 999999999999999,
+  "max_batch_blob_bytes": 4194304,
+  "max_compressed_batch_bytes": 2097152,
+  "max_peasant_blob_bytes": 24576,
+  "max_blocks_per_batch": 256,
+  "max_raw_tx_bytes": 131072,
+  "max_force_raw_tx_bytes": 16384,
+  "max_permanent_l1_unit_bytes": 34816,
+  "max_l1_unit_fee_bytes": 1000000,
+  "max_gov_cosigners": 10,
+  "max_fee_policy_gwei": 999999,
+  "gov_operating_fee_bytes": 12000,
+  "gov_bounce_fee_bytes": 12000,
+  "gov_min_stake_bytes": 10000,
+  "gov_max_locks": 16,
+  "gov_max_version_len": 32,
+  "gov_max_challenge_seconds": 2592000,
+  "gov_proposal_activation_window_seconds": 604800
+}

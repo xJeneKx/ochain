@@ -1,0 +1,44 @@
+diff --git a/crates/engine/tree/src/tree/mod.rs b/crates/engine/tree/src/tree/mod.rs
+--- a/crates/engine/tree/src/tree/mod.rs
++++ b/crates/engine/tree/src/tree/mod.rs
+@@ -1082,11 +1082,15 @@
+         let new_head_hash = canonical_header.hash();
+         let new_head_number = canonical_header.number();
+ 
+-        // Load the canonical ancestor's block
+-        let executed_block = self.canonical_block_by_hash(new_head_hash)?;
+-        // Perform the reorg to properly handle the unwind
+-        self.canonical_in_memory_state
+-            .update_chain(NewCanonicalChain::Reorg { new: vec![executed_block], old: old_blocks });
++        // Genesis is already on disk and has no parent state from which to
++        // reconstruct an executed block. Only remove its speculative descendants.
++        let new = if new_head_number == 0 {
++            Vec::new()
++        } else {
++            vec![self.canonical_block_by_hash(new_head_hash)?]
++        };
++        self.canonical_in_memory_state
++            .update_chain(NewCanonicalChain::Reorg { new, old: old_blocks });
+ 
+         // CRITICAL: Update the canonical head after the reorg
+         // This ensures get_canonical_head() returns the correct block
+@@ -3192,7 +3196,17 @@
+ 
+         // Only query DB if block could be persisted (number <= last persisted block).
+         // New blocks from CL always have number > last persisted, so skip DB lookup for them.
+-        if block_num_hash.number <= self.persistence_state.last_persisted_block.number {
+-            match self.provider.sealed_header_by_hash(block_num_hash.hash) {
++        let mut persisted_tip = self
++            .state
++            .tree_state
++            .canonical_block_number()
++            .min(self.persistence_state.last_persisted_block.number);
++        if let Some((_, _, persistence_state::CurrentPersistenceAction::RemovingBlocks { new_tip_num })) =
++            &self.persistence_state.rx
++        {
++            persisted_tip = persisted_tip.min(*new_tip_num);
++        }
++        if block_num_hash.number <= persisted_tip {
++            match self.find_canonical_header(block_num_hash.hash) {
+                 Err(err) => {
+                     let block = convert_to_block(self, input)?;

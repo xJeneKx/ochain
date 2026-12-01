@@ -1,0 +1,106 @@
+name: ochain
+services:
+  bridge:
+    build:
+      context: .
+      target: bridge
+    image: ochain-bridge:local
+    init: true
+    restart: unless-stopped
+    environment:
+      OBYTE_TESTNET: "1"
+      testnet: "1"
+      OBYTE_DATA_DIR: /var/lib/obyte/testnet
+      BRIDGE_MUTATION_TOKEN: "${BRIDGE_MUTATION_TOKEN:-}"
+      BRIDGE_READ_TOKEN: "${BRIDGE_READ_TOKEN:-}"
+    command:
+      - sh
+      - -ec
+      - >-
+        umask 077;
+        mkdir -p /var/lib/obyte /var/lib/ochain-secrets && chmod 700 /var/lib/ochain-secrets;
+        rm -f /var/lib/ochain-secrets/mutation-token /var/lib/ochain-secrets/mutation-token.tmp;
+        if [ -z "$$BRIDGE_MUTATION_TOKEN" ]; then
+          if [ ! -s /var/lib/obyte/.bridge-mutation-token ]; then
+            node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))" > /var/lib/obyte/.bridge-mutation-token.tmp &&
+            chmod 600 /var/lib/obyte/.bridge-mutation-token.tmp &&
+            mv /var/lib/obyte/.bridge-mutation-token.tmp /var/lib/obyte/.bridge-mutation-token;
+          fi;
+          BRIDGE_MUTATION_TOKEN=$$(cat /var/lib/obyte/.bridge-mutation-token);
+        fi;
+        if [ -z "$$BRIDGE_READ_TOKEN" ]; then
+          if [ ! -s /var/lib/ochain-secrets/read-token ]; then
+            node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('hex'))" > /var/lib/ochain-secrets/read-token.tmp &&
+            chmod 600 /var/lib/ochain-secrets/read-token.tmp &&
+            mv /var/lib/ochain-secrets/read-token.tmp /var/lib/ochain-secrets/read-token;
+          fi;
+          BRIDGE_READ_TOKEN=$$(cat /var/lib/ochain-secrets/read-token);
+        fi;
+        export BRIDGE_MUTATION_TOKEN BRIDGE_READ_TOKEN;
+        exec node obyte-bridge/bin/obyte-bridge.cjs
+    volumes:
+      - obyte:/var/lib/obyte
+      - bridge-secrets:/var/lib/ochain-secrets
+    ports:
+      - "127.0.0.1:8545:8545"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8651/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  validator:
+    build: .
+    image: ochain-node:local
+    init: true
+    environment:
+      testnet: "1"
+      BRIDGE_READ_TOKEN: "${BRIDGE_READ_TOKEN:-}"
+    restart: unless-stopped
+    network_mode: service:bridge
+    depends_on:
+      bridge:
+        condition: service_healthy
+    volumes:
+      - validator:/var/lib/ochain
+      - bridge-secrets:/var/lib/ochain-secrets:ro
+    entrypoint: ["sh", "-ec"]
+    command:
+      - >-
+        if [ -z "$$BRIDGE_READ_TOKEN" ] && [ -s /var/lib/ochain-secrets/read-token ]; then
+          BRIDGE_READ_TOKEN=$$(cat /var/lib/ochain-secrets/read-token);
+        fi;
+        export BRIDGE_READ_TOKEN;
+        node deploy/local/init.cjs &&
+        exec ochain-node run --role validator --datadir /var/lib/ochain/db
+        --genesis /var/lib/ochain/chain/genesis.json --ochain-config /var/lib/ochain/chain/ochain-config.json
+        --http-port 8555 --bridge-url http://127.0.0.1:8651
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -H 'Content-Type: application/json' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_chainId\",\"params\":[]}' http://127.0.0.1:8555 | grep -q '0x20a45'"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 900s
+
+  gateway:
+    image: ochain-node:local
+    pull_policy: never
+    init: true
+    restart: unless-stopped
+    network_mode: service:bridge
+    depends_on:
+      validator:
+        condition: service_healthy
+    # Security isolation: gateway never mounts bridge-secrets or receives BRIDGE_*_TOKEN.
+    command: ["gateway", "--listen-addr", "0.0.0.0:8545", "--validator-rpc", "http://127.0.0.1:8555", "--chain-name", "Ochain Local", "--public-rpc-url", "http://127.0.0.1:8545/rpc"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8545/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
+volumes:
+  obyte:
+  validator:
+  bridge-secrets:
